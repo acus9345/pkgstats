@@ -1,12 +1,17 @@
 # Changelog
 
+## 0.1.8
+
+- Drag to reorder the sidebar menu and followed items.
+- Give each followed chart its own ID so duplicate-metric charts stay independent.
+
 ## 0.1.7
 
 - New README screenshot. No code changes.
 
 ## 0.1.6
 
-- Stat cards are a fixed grid of equal tiles. Followed items show a change badge ("▲ +2", "No change") and a small trend line from their daily snapshots.
+- Stat cards are a fixed grid of equal tiles. Followed items show a change badge ("??+2", "No change") and a small trend line from their daily snapshots.
 - Long repo descriptions in the items table are cut at the card's edge (full text on hover) instead of widening the page.
 
 ## 0.1.5
