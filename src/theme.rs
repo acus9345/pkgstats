@@ -240,6 +240,9 @@ fn apply_visuals(ctx: &egui::Context) {
     v.selection.bg_fill = sel_fill;
     v.selection.stroke = Stroke::new(1.0, sel_text);
     v.override_text_color = None;
+    // egui's default weak text (text faded halfway to the background) is about
+    // 3.5:1 on these surfaces; the muted tone keeps every .weak() label at 4.5:1 or more.
+    v.weak_text_color = Some(p.muted);
 
     let radius = CornerRadius::same(8);
     let w = &mut v.widgets;

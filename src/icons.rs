@@ -263,8 +263,17 @@ pub fn nav_row(ui: &mut Ui, icon: Option<Icon>, badge: Option<Source>, text: &st
     if ui.is_rect_visible(rect) {
         let v = ui.style().interact_selectable(&resp, selected);
         let painter = ui.painter();
-        if selected || resp.hovered() {
+        if selected || resp.hovered() || resp.has_focus() {
             painter.rect_filled(rect, CornerRadius::same(6), v.weak_bg_fill);
+        }
+        if selected {
+            // The selected tint alone is under 3:1 against the sidebar, so mark it
+            // with a bar in the selection colour too. Left edge: clear of the scroll bar.
+            let bar = Rect::from_min_size(pos2(rect.left() + 2.0, rect.top() + 8.0), vec2(3.0, rect.height() - 16.0));
+            painter.rect_filled(bar, 1.5, ui.visuals().selection.stroke.color);
+        }
+        if resp.has_focus() {
+            painter.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.5, ui.visuals().selection.stroke.color), StrokeKind::Inside);
         }
         let lead = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(16.0, 16.0));
         if let Some(source) = badge {

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.9
+
+- The selected sidebar item has a bar on its left edge, and sidebar rows show an outline when focused with the keyboard.
+- Faint text (empty-list notes, times, section headers) is brighter, at least 4.5:1 against the background.
+- The FOLLOWED and HISTORY headers line up with the sidebar icons.
+
 ## 0.1.8
 
 - Drag to reorder the sidebar menu and followed items.

@@ -686,7 +686,12 @@ impl App {
         let mut action = None;
         let heading = |ui: &mut egui::Ui, text: &str| {
             ui.add_space(10.0);
-            ui.label(RichText::new(text).small().strong().weak());
+            // Indented to the nav icons' left edge so headers and icons share one axis.
+            ui.horizontal(|ui| {
+                // Badges and icons start 10px into the row (16px box centred at 18px).
+                ui.add_space(10.0);
+                ui.label(RichText::new(text).small().strong().weak());
+            });
             ui.add_space(2.0);
         };
 
