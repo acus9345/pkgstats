@@ -51,17 +51,8 @@ fn main() -> eframe::Result {
 }
 
 fn snapshot_followed() {
-    let mut store = Store::load();
     let token = saved_or_env_token();
-    for f in store.stale() {
-        match api::fetch(f.source, f.kind, &f.query, token.as_deref()) {
-            Ok(report) => {
-                store.record(&f.key(), &report);
-            }
-            Err(e) => store.record_error(&f.key(), e),
-        }
-    }
-    let _ = store.save();
+    let _ = Store::snapshot(|f| api::fetch(f.source, f.kind, &f.query, token.as_deref()));
 }
 
 /// The connected account's token, else the GITHUB_TOKEN environment variable.

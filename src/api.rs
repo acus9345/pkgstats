@@ -115,6 +115,9 @@ pub fn fetch(source: Source, kind: Kind, query: &str, github_token: Option<&str>
 struct Http {
     agent: ureq::Agent,
     github_token: Option<String>,
+    /// Canned answers by URL; any other URL is a 404.
+    #[cfg(test)]
+    canned: Option<HashMap<String, Result<Value, String>>>,
 }
 
 impl Http {
@@ -126,10 +129,16 @@ impl Http {
         Self {
             agent,
             github_token: github_token.filter(|t| !t.is_empty()).map(str::to_owned),
+            #[cfg(test)]
+            canned: None,
         }
     }
 
     fn get_json(&self, url: &str) -> Result<Value, String> {
+        #[cfg(test)]
+        if let Some(canned) = &self.canned {
+            return canned.get(url).cloned().unwrap_or_else(|| Err(NOT_FOUND.into()));
+        }
         // Short-lived cache: going Back, drilling in and Following refreshes reuse responses
         // instead of spending the registries' rate limits again.
         const TTL: Duration = Duration::from_secs(10 * 60);
@@ -193,6 +202,10 @@ impl Http {
     }
 
     fn post_xml(&self, url: &str, body: &str) -> Result<String, String> {
+        #[cfg(test)]
+        if self.canned.is_some() {
+            return self.get_json(url).map(|v| v.as_str().unwrap_or_default().to_string());
+        }
         self.agent
             .post(url)
             .set("Content-Type", "text/xml")
@@ -249,6 +262,11 @@ fn metric(label: &str, value: impl Into<String>) -> Metric {
     let is_count = !value.is_empty() && value.chars().all(|c| c.is_ascii_digit() || c == ',');
     let num = is_count.then(|| value.replace(',', "").parse().ok()).flatten();
     Metric { label: label.into(), value, num }
+}
+
+/// A metric that is a name, tag or date, never a count, even if it is all digits.
+fn text_metric(label: &str, value: impl Into<String>) -> Metric {
+    Metric { label: label.into(), value: value.into(), num: None }
 }
 
 fn date_only(iso: &str) -> String {
@@ -433,7 +451,7 @@ fn github_repo(http: &Http, query: &str) -> FetchResult {
         metric("Last push", date_only(&s(&r, "pushed_at"))),
     ];
     if !release.is_empty() {
-        metrics.push(metric("Latest release", release));
+        metrics.push(text_metric("Latest release", release));
     }
 
     Ok(Report {
@@ -650,7 +668,7 @@ fn npm_user(http: &Http, user: &str) -> FetchResult {
             metric("Packages", fmt_num(items.len() as f64)),
             metric("Weekly downloads", fmt_num(weekly)),
             metric("Monthly downloads", fmt_num(monthly)),
-            metric("Top package", items.first().map(|i| i.name.clone()).unwrap_or_default()),
+            text_metric("Top package", items.first().map(|i| i.name.clone()).unwrap_or_default()),
         ],
         charts,
         columns: vec!["Weekly".into(), "Monthly".into(), "Version".into(), "Published".into()],
@@ -728,8 +746,22 @@ fn npm_daily_downloads(http: &Http, names: &[String]) -> BTreeMap<String, Vec<(S
 
 fn npm_package(http: &Http, pkg: &str) -> FetchResult {
     // Scoped names (@scope/name) keep their slash on the registry and the downloads API.
-    let path = pkg.replace(' ', "").to_lowercase();
-    let latest = match http.get_json(&format!("https://registry.npmjs.org/{path}/latest")) {
+    let typed = pkg.replace(' ', "");
+    let mut path = typed.to_lowercase();
+    let latest_of = |p: &str| http.get_json(&format!("https://registry.npmjs.org/{p}/latest"));
+    let mut latest = latest_of(&path);
+    // Names from before npm required lower case are still in use, and are not the
+    // same package as their lower-case twin: JSONStream (millions of downloads a
+    // week) and jsonstream. With both there, the more downloaded one is meant.
+    if typed != path && let Ok(old) = latest_of(&typed) {
+        let weekly = |p: &str| {
+            http.get_json(&format!("https://api.npmjs.org/downloads/point/last-week/{p}")).map_or(0.0, |v| n(&v, "downloads"))
+        };
+        if latest.is_err() || weekly(&typed) > weekly(&path) {
+            (path, latest) = (typed, Ok(old));
+        }
+    }
+    let latest = match latest {
         Err(e) if e == NOT_FOUND => return npm_search(http, pkg),
         other => other?,
     };
@@ -741,7 +773,7 @@ fn npm_package(http: &Http, pkg: &str) -> FetchResult {
                 .map(|a| a.iter().map(|d| (s(d, "day"), n(d, "downloads"))).collect())
                 .unwrap_or_default();
             let sum_last = |days: usize| -> f64 { points.iter().rev().take(days).map(|p| p.1).sum() };
-            let totals = [points.last().map_or(0.0, |p| p.1), sum_last(7), sum_last(30), sum_last(365)];
+            let totals = [points.last().map_or(0.0, |p| p.1), sum_last(7), sum_last(30), sum_last(365)].map(Some);
             (points, totals, None)
         }
         Err(range_err) => {
@@ -754,11 +786,13 @@ fn npm_package(http: &Http, pkg: &str) -> FetchResult {
             if totals.iter().all(Result::is_err) {
                 return Err(format!("npm downloads: {range_err}"));
             }
-            let totals = totals.map(|t| t.unwrap_or(0.0));
+            // One that failed shows as unknown; a 0 would be kept as today's number.
+            let totals = totals.map(Result::ok);
             (Vec::new(), totals, Some(format!("Daily chart unavailable: {range_err}")))
         }
     };
 
+    let total = |t: Option<f64>| t.map_or_else(|| "—".to_string(), fmt_num);
     let deps = latest["dependencies"].as_object().map_or(0, |m| m.len());
     let maintainers = latest["maintainers"].as_array().map_or(0, |a| a.len());
 
@@ -767,10 +801,10 @@ fn npm_package(http: &Http, pkg: &str) -> FetchResult {
         subtitle: s(&latest, "description"),
         url: format!("https://www.npmjs.com/package/{path}"),
         metrics: vec![
-            metric("Last day", fmt_num(totals[0])),
-            metric("Last 7 days", fmt_num(totals[1])),
-            metric("Last 30 days", fmt_num(totals[2])),
-            metric("Last 365 days", fmt_num(totals[3])),
+            metric("Last day", total(totals[0])),
+            metric("Last 7 days", total(totals[1])),
+            metric("Last 30 days", total(totals[2])),
+            metric("Last 365 days", total(totals[3])),
             metric("License", s(&latest, "license")),
             metric("Dependencies", deps.to_string()),
             metric("Maintainers", maintainers.to_string()),
@@ -837,10 +871,12 @@ fn pypi_user(http: &Http, user: &str) -> FetchResult {
     const LIMIT: usize = 40;
     let mut items = Vec::new();
     let mut weekly_total = 0.0;
+    let mut missing = 0;
     for (name, role) in packages.iter().take(LIMIT) {
-        let recent = http
-            .get_json(&format!("https://pypistats.org/api/packages/{}/recent", pep503(name)))
-            .ok();
+        let recent = http.get_json(&format!("https://pypistats.org/api/packages/{}/recent", pep503(name)));
+        // A 404 is a package with no downloads yet; anything else is a gap in the totals.
+        missing += usize::from(recent.as_ref().is_err_and(|e| *e != NOT_FOUND));
+        let recent = recent.ok();
         let d = recent.as_ref().map(|r| &r["data"]);
         let week = d.map_or(0.0, |d| n(d, "last_week"));
         let month = d.map_or(0.0, |d| n(d, "last_month"));
@@ -860,6 +896,15 @@ fn pypi_user(http: &Http, user: &str) -> FetchResult {
     sort_items(&mut items);
     let monthly: f64 = items.iter().map(|i| i.sort_key).sum();
     let weekly: f64 = weekly_total;
+    // Incomplete totals read "≥ 1,234", which also keeps them out of the daily snapshots.
+    let total = |x: f64| if missing == 0 { fmt_num(x) } else { format!("≥ {}", fmt_num(x)) };
+    let mut notes = Vec::new();
+    if packages.len() > LIMIT {
+        notes.push(format!("Download stats fetched for the first {LIMIT} of {} packages.", packages.len()));
+    }
+    if missing > 0 {
+        notes.push(format!("pypistats.org didn't answer for {missing} package(s), so the totals are too low. Search again in a minute."));
+    }
 
     Ok(Report {
         is_search: false,
@@ -868,14 +913,13 @@ fn pypi_user(http: &Http, user: &str) -> FetchResult {
         url: format!("https://pypi.org/user/{user}/"),
         metrics: vec![
             metric("Packages", fmt_num(packages.len() as f64)),
-            metric("Weekly downloads", fmt_num(weekly)),
-            metric("Monthly downloads", fmt_num(monthly)),
-            metric("Top package", items.first().map(|i| i.name.clone()).unwrap_or_default()),
+            metric("Weekly downloads", total(weekly)),
+            metric("Monthly downloads", total(monthly)),
+            text_metric("Top package", items.first().map(|i| i.name.clone()).unwrap_or_default()),
         ],
         charts: top_bars(&items, "Top packages by monthly downloads").into_iter().collect(),
         columns: vec!["Weekly".into(), "Monthly".into(), "Role".into()],
-        note: (packages.len() > LIMIT)
-            .then(|| format!("Download stats fetched for the first {LIMIT} of {} packages.", packages.len())),
+        note: (!notes.is_empty()).then(|| notes.join(" ")),
         items,
     })
 }
@@ -1006,7 +1050,7 @@ fn crates_user(http: &Http, user: &str) -> FetchResult {
             metric("Crates", fmt_num(crates.len() as f64)),
             metric("All-time downloads", fmt_num(total)),
             metric("Last 90 days", fmt_num(recent)),
-            metric("Top crate", items.first().map(|i| i.name.clone()).unwrap_or_default()),
+            text_metric("Top crate", items.first().map(|i| i.name.clone()).unwrap_or_default()),
         ],
         charts: top_bars(&items, "Top crates by all-time downloads").into_iter().collect(),
         columns: vec!["All-time".into(), "Last 90 days".into(), "Version".into(), "Updated".into()],
@@ -1106,6 +1150,7 @@ fn crates_package(http: &Http, name: &str) -> FetchResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn formats_numbers() {
@@ -1161,6 +1206,81 @@ mod tests {
         assert_eq!((limits.core_limit, limits.search_limit), (60.0, 10.0));
         let err = github_account("ghp_not_a_real_token").unwrap_err();
         assert!(err.contains("401"), "{err}");
+    }
+
+    fn canned(answers: Vec<(&str, Result<Value, String>)>) -> Http {
+        let mut http = Http::new(None);
+        http.canned = Some(answers.into_iter().map(|(url, v)| (url.to_string(), v)).collect());
+        http
+    }
+
+    #[test]
+    fn npm_names_with_capitals_are_their_own_package() {
+        let latest = |name: &str| Ok(json!({ "name": name, "version": "1.0.0" }));
+        let weekly = |x: u32| Ok(json!({ "downloads": x }));
+        let title = |old: u32, new: u32| {
+            let http = canned(vec![
+                ("https://registry.npmjs.org/JSONStream/latest", latest("JSONStream")),
+                ("https://registry.npmjs.org/jsonstream/latest", latest("jsonstream")),
+                ("https://api.npmjs.org/downloads/point/last-week/JSONStream", weekly(old)),
+                ("https://api.npmjs.org/downloads/point/last-week/jsonstream", weekly(new)),
+            ]);
+            npm_package(&http, "JSONStream").unwrap().title
+        };
+        assert_eq!(title(11_000_000, 9_000), "JSONStream @ 1.0.0");
+        // The other way round, as with "jQuery" and "jquery".
+        assert_eq!(title(9_000, 11_000_000), "jsonstream @ 1.0.0");
+        // A capital typed by habit still finds the only package there is.
+        let http = canned(vec![
+            ("https://registry.npmjs.org/react/latest", latest("react")),
+            ("https://api.npmjs.org/downloads/point/last-week/react", weekly(5)),
+        ]);
+        assert_eq!(npm_package(&http, "React").unwrap().title, "react @ 1.0.0");
+    }
+
+    #[test]
+    fn npm_downloads_that_did_not_load_are_not_recorded_as_zero() {
+        let http = canned(vec![
+            ("https://registry.npmjs.org/x/latest", Ok(json!({ "name": "x", "version": "1.0.0" }))),
+            ("https://api.npmjs.org/downloads/range/last-year/x", Err(RATE_LIMITED.into())),
+            ("https://api.npmjs.org/downloads/point/last-week/x", Ok(json!({ "downloads": 70 }))),
+        ]);
+        let tracked = npm_package(&http, "x").unwrap().tracked();
+        assert_eq!(tracked.get("Last 7 days"), Some(&70.0));
+        assert_eq!(tracked.get("Last 30 days"), None, "{tracked:?}");
+    }
+
+    #[test]
+    fn pypi_totals_with_gaps_are_marked_and_not_recorded() {
+        let xml = "<string>Owner</string><string>a</string><string>Owner</string><string>b</string>";
+        let stats = |x: u32| Ok(json!({ "data": { "last_week": x, "last_month": x * 4 } }));
+        let user = |b: Result<Value, String>| {
+            let http = canned(vec![
+                ("https://pypi.org/pypi", Ok(xml.into())),
+                ("https://pypistats.org/api/packages/a/recent", stats(1000)),
+                ("https://pypistats.org/api/packages/b/recent", b),
+            ]);
+            pypi_user(&http, "me").unwrap()
+        };
+        let weekly = |r: &Report| r.metrics.iter().find(|m| m.label == "Weekly downloads").unwrap().value.clone();
+        let gap = user(Err(RATE_LIMITED.into()));
+        assert_eq!(weekly(&gap), "≥ 1,000");
+        assert_eq!(gap.tracked().get("Weekly downloads"), None);
+        assert!(gap.note.unwrap().contains("1 package(s)"));
+        // A package pypistats has no numbers for (404) is not a gap.
+        let new = user(Err(NOT_FOUND.into()));
+        assert_eq!((weekly(&new).as_str(), new.note), ("1,000", None));
+    }
+
+    #[test]
+    fn a_release_tag_of_digits_is_not_a_count() {
+        let http = canned(vec![
+            ("https://api.github.com/repos/o/r", Ok(json!({ "full_name": "o/r", "stargazers_count": 3 }))),
+            ("https://api.github.com/repos/o/r/releases/latest", Ok(json!({ "tag_name": "20240101" }))),
+        ]);
+        let tracked = github_repo(&http, "o/r").unwrap().tracked();
+        assert_eq!(tracked.get("Stars"), Some(&3.0));
+        assert_eq!(tracked.get("Latest release"), None);
     }
 
     #[test]

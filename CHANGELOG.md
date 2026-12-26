@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+- The hourly snapshot task no longer undoes what you followed, unfollowed or reordered in the open app while it was fetching.
+- A `following.json` that can't be read or parsed is no longer replaced by an empty list, history included. A damaged file is kept as `following.damaged-<date>.json`.
+- npm packages with capitals in their name open the right package: "JSONStream" showed the numbers of the unrelated "jsonstream".
+- When npm or pypistats.org doesn't answer for part of the numbers, the gap shows as "—" or "≥", with a note, and isn't recorded as 0 in the daily history.
+- A release tag made only of digits is no longer tracked as a count.
+
 ## 0.1.9
 
 - The selected sidebar item has a bar on its left edge, and sidebar rows show an outline when focused with the keyboard.

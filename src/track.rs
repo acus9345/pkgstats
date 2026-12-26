@@ -1,11 +1,11 @@
 //! Followed users / packages and their daily snapshots, saved as JSON in the
 //! user's data directory (e.g. %APPDATA%\PkgStats\following.json on Windows).
 
-use crate::api::{Kind, Report, Source};
+use crate::api::{FetchResult, Kind, Report, Source};
 use chrono::{Duration, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// date (YYYY-MM-DD) -> metric label -> value
 pub type History = BTreeMap<String, BTreeMap<String, f64>>;
@@ -62,6 +62,10 @@ pub struct Store {
     pub my_username: String,
     #[serde(default)]
     pub followed: Vec<Followed>,
+    /// Why the saved file could not be read. While set, nothing is saved, so
+    /// the file with the followed list and its history is not replaced.
+    #[serde(skip)]
+    pub unread: Option<String>,
 }
 
 pub fn key(source: Source, kind: Kind, query: &str) -> String {
@@ -82,14 +86,35 @@ impl Store {
     }
 
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        Self::load_from(&Self::path())
+    }
+
+    /// The saved list, or an empty one if there is none yet. A file that can't
+    /// be read is left alone; one that isn't valid is kept as a copy.
+    fn load_from(path: &Path) -> Self {
+        let unread = |why: String| Self { unread: Some(why), ..Default::default() };
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(e) => return unread(format!("{} can't be read ({e}); restart PkgStats to try again", path.display())),
+        };
+        serde_json::from_str(&text).unwrap_or_else(|e| {
+            let copy = path.with_file_name(format!("following.damaged-{}.json", today()));
+            match std::fs::copy(path, copy) {
+                Ok(_) => Self::default(),
+                Err(_) => unread(format!("{} is damaged ({e})", path.display())),
+            }
+        })
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let path = Self::path();
+        self.save_to(&Self::path())
+    }
+
+    fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some(why) = &self.unread {
+            return Err(why.clone());
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
@@ -97,7 +122,32 @@ impl Store {
         // Write then rename, so a crash mid-write can't wipe the history.
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    }
+
+    /// Fetch and save today's numbers for everything that lacks them.
+    pub fn snapshot(fetch: impl Fn(&Followed) -> FetchResult) -> Result<(), String> {
+        Self::snapshot_at(&Self::path(), fetch)
+    }
+
+    fn snapshot_at(path: &Path, fetch: impl Fn(&Followed) -> FetchResult) -> Result<(), String> {
+        let results: Vec<(String, FetchResult)> =
+            Self::load_from(path).stale().iter().map(|f| (f.key(), fetch(f))).collect();
+        if results.is_empty() {
+            return Ok(());
+        }
+        // Fetching takes a while and the app may be open, so the results go
+        // into the list as it is now, not as it was at the start.
+        let mut store = Self::load_from(path);
+        for (key, result) in results {
+            match result {
+                Ok(report) => {
+                    store.record(&key, &report);
+                }
+                Err(e) => store.record_error(&key, e),
+            }
+        }
+        store.save_to(path)
     }
 
     pub fn find(&self, key: &str) -> Option<&Followed> {
@@ -160,6 +210,60 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An empty folder of its own for one test's `following.json`.
+    fn file(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pkgstats-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("following.json")
+    }
+
+    fn queries(path: &Path) -> Vec<String> {
+        Store::load_from(path).followed.into_iter().map(|f| f.query).collect()
+    }
+
+    #[test]
+    fn a_snapshot_keeps_what_the_open_app_saved_meanwhile() {
+        let path = file("meanwhile");
+        let mut app = Store::default();
+        app.follow(Source::Npm, Kind::Package, "a");
+        app.follow(Source::Npm, Kind::Package, "b");
+        app.save_to(&path).unwrap();
+        Store::snapshot_at(&path, |f| {
+            if f.query == "a" {
+                // While the first fetch runs, the person follows c and unfollows b.
+                let mut app = Store::load_from(&path);
+                app.follow(Source::Npm, Kind::Package, "c");
+                app.unfollow(&key(Source::Npm, Kind::Package, "b"));
+                app.save_to(&path).unwrap();
+            }
+            Err("offline".into())
+        })
+        .unwrap();
+        assert_eq!(queries(&path), ["a", "c"]);
+        assert_eq!(Store::load_from(&path).followed[0].last_error.as_deref(), Some("offline"));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_does_not_load_is_not_lost() {
+        let path = file("damaged");
+        std::fs::write(&path, "{\"followed\": [ {\"source\": \"Hex\"").unwrap();
+        // The hourly snapshot changes nothing, and starting over keeps a copy.
+        Store::snapshot_at(&path, |_| unreachable!()).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("Hex"));
+        let mut store = Store::load_from(&path);
+        store.follow(Source::Npm, Kind::Package, "a");
+        store.save_to(&path).unwrap();
+        let copy = path.with_file_name(format!("following.damaged-{}.json", today()));
+        assert!(std::fs::read_to_string(copy).unwrap().contains("Hex"));
+        // A file that can't even be read (here: a folder) is never written over.
+        let dir = path.with_file_name("folder.json");
+        std::fs::create_dir(&dir).unwrap();
+        assert!(Store::load_from(&dir).save_to(&dir).is_err());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
 
     #[test]
     fn computes_changes_against_older_snapshots() {
