@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## 0.1.10
 
 - The hourly snapshot task no longer undoes what you followed, unfollowed or reordered in the open app while it was fetching.
 - A `following.json` that can't be read or parsed is no longer replaced by an empty list, history included. A damaged file is kept as `following.damaged-<date>.json`.
